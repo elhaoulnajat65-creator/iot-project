@@ -1,0 +1,3 @@
+user iotuser
+topic read sensors/+/data
+topic write sensors/+/data

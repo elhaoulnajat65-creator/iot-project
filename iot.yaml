@@ -1,0 +1,412 @@
+# iot.yaml - Chaîne IoT (Mosquitto, Telegraf, InfluxDB, Grafana, capteurs simulés)
+#
+# Secrets attendus dans le namespace "iot" (créés par deploy-k8s.ps1, JAMAIS écrits dans ce fichier) :
+#   - mosquitto-tls        : ca.crt, server.crt, server.key
+#   - mosquitto-passwd     : passwd
+#   - mosquitto-acl        : (ConfigMap) aclfile
+#   - mqtt-credentials     : MQTT_USER, MQTT_PASSWORD
+#   - influx-credentials   : INFLUX_TOKEN, INFLUX_ADMIN_PASSWORD
+#   - grafana-credentials  : GF_ADMIN_PASSWORD
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: iot
+---
+# ---------- Configurations ----------
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mosquitto-config
+  namespace: iot
+data:
+  mosquitto.conf: |
+    listener 8883
+    allow_anonymous false
+    password_file /mosquitto/passwd/passwd
+    acl_file /mosquitto/acl/aclfile
+
+    cafile /mosquitto/certs/ca.crt
+    certfile /mosquitto/certs/server.crt
+    keyfile /mosquitto/certs/server.key
+
+    persistence true
+    persistence_location /mosquitto/data/
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: telegraf-config
+  namespace: iot
+data:
+  telegraf.conf: |
+    [agent]
+      interval = "5s"
+      flush_interval = "5s"
+
+    [[inputs.mqtt_consumer]]
+      servers = ["ssl://mosquitto:8883"]
+      tls_ca = "/etc/telegraf/certs/ca.crt"
+      username = "$MQTT_USER"
+      password = "$MQTT_PASSWORD"
+      topics = ["sensors/+/data"]
+      data_format = "json"
+      name_override = "sensor_data"
+
+      [[inputs.mqtt_consumer.topic_parsing]]
+        topic = "sensors/+/data"
+        tags = "_/sensor_id/_"
+
+    [[outputs.influxdb_v2]]
+      urls = ["http://influxdb:8086"]
+      token = "$INFLUX_TOKEN"
+      organization = "ocp"
+      bucket = "iot"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasource
+  namespace: iot
+data:
+  influxdb.yml: |
+    apiVersion: 1
+    datasources:
+      - name: InfluxDB
+        type: influxdb
+        access: proxy
+        url: http://influxdb:8086
+        jsonData:
+          version: Flux
+          organization: ocp
+          defaultBucket: iot
+        secureJsonData:
+          token: $INFLUX_TOKEN
+---
+# ---------- Volumes persistants ----------
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: influx-data
+  namespace: iot
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana-data
+  namespace: iot
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mosquitto-data
+  namespace: iot
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# ---------- Mosquitto ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mosquitto
+  namespace: iot
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: mosquitto}
+  template:
+    metadata:
+      labels: {app: mosquitto}
+    spec:
+      securityContext:
+        fsGroup: 1883
+      initContainers:
+        # Copie l'ACL avec le bon propriétaire et des droits stricts
+        # (supprime les avertissements "world readable" / "owner is not mosquitto")
+        - name: fix-acl
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - cp /acl-src/aclfile /acl/aclfile && chown 1883:1883 /acl/aclfile && chmod 0600 /acl/aclfile
+          volumeMounts:
+            - name: acl-src
+              mountPath: /acl-src
+            - name: acl
+              mountPath: /acl
+      containers:
+        - name: mosquitto
+          image: eclipse-mosquitto:2
+          ports:
+            - containerPort: 8883
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 300m, memory: 128Mi}
+          volumeMounts:
+            - name: config
+              mountPath: /mosquitto/config/mosquitto.conf
+              subPath: mosquitto.conf
+            - name: certs
+              mountPath: /mosquitto/certs
+              readOnly: true
+            - name: passwd
+              mountPath: /mosquitto/passwd/passwd
+              subPath: passwd
+              readOnly: true
+            - name: acl
+              mountPath: /mosquitto/acl
+              readOnly: true
+            - name: data
+              mountPath: /mosquitto/data
+      volumes:
+        - name: config
+          configMap:
+            name: mosquitto-config
+        - name: certs
+          secret:
+            secretName: mosquitto-tls
+            defaultMode: 0440
+        - name: passwd
+          secret:
+            secretName: mosquitto-passwd
+            defaultMode: 0440
+        - name: acl-src
+          configMap:
+            name: mosquitto-acl
+        - name: acl
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: mosquitto-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mosquitto
+  namespace: iot
+spec:
+  selector: {app: mosquitto}
+  ports:
+    - port: 8883
+      targetPort: 8883
+---
+# ---------- InfluxDB ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: influxdb
+  namespace: iot
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: influxdb}
+  template:
+    metadata:
+      labels: {app: influxdb}
+    spec:
+      containers:
+        - name: influxdb
+          image: influxdb:2.7
+          ports:
+            - containerPort: 8086
+          env:
+            - {name: DOCKER_INFLUXDB_INIT_MODE, value: setup}
+            - {name: DOCKER_INFLUXDB_INIT_USERNAME, value: admin}
+            - {name: DOCKER_INFLUXDB_INIT_ORG, value: ocp}
+            - {name: DOCKER_INFLUXDB_INIT_BUCKET, value: iot}
+            - name: DOCKER_INFLUXDB_INIT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: influx-credentials, key: INFLUX_ADMIN_PASSWORD}
+            - name: DOCKER_INFLUXDB_INIT_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef: {name: influx-credentials, key: INFLUX_TOKEN}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: 1000m, memory: 1Gi}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/influxdb2
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: influx-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: influxdb
+  namespace: iot
+spec:
+  selector: {app: influxdb}
+  ports:
+    - port: 8086
+      targetPort: 8086
+---
+# ---------- Telegraf ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telegraf
+  namespace: iot
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: telegraf}
+  template:
+    metadata:
+      labels: {app: telegraf}
+    spec:
+      containers:
+        - name: telegraf
+          image: telegraf:1.30
+          env:
+            - name: INFLUX_TOKEN
+              valueFrom:
+                secretKeyRef: {name: influx-credentials, key: INFLUX_TOKEN}
+            - name: MQTT_USER
+              valueFrom:
+                secretKeyRef: {name: mqtt-credentials, key: MQTT_USER}
+            - name: MQTT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mqtt-credentials, key: MQTT_PASSWORD}
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {cpu: 300m, memory: 192Mi}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/telegraf/telegraf.conf
+              subPath: telegraf.conf
+            - name: mqtt-ca
+              mountPath: /etc/telegraf/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: telegraf-config
+        - name: mqtt-ca
+          secret:
+            secretName: mosquitto-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+---
+# ---------- Grafana ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: iot
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: grafana}
+  template:
+    metadata:
+      labels: {app: grafana}
+    spec:
+      securityContext:
+        fsGroup: 472
+      containers:
+        - name: grafana
+          image: grafana/grafana:10.4.2
+          ports:
+            - containerPort: 3000
+          env:
+            - {name: GF_SECURITY_ADMIN_USER, value: admin}
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: grafana-credentials, key: GF_ADMIN_PASSWORD}
+            - name: INFLUX_TOKEN
+              valueFrom:
+                secretKeyRef: {name: influx-credentials, key: INFLUX_TOKEN}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/grafana
+            - name: datasource
+              mountPath: /etc/grafana/provisioning/datasources/influxdb.yml
+              subPath: influxdb.yml
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: grafana-data
+        - name: datasource
+          configMap:
+            name: grafana-datasource
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: iot
+spec:
+  selector: {app: grafana}
+  ports:
+    - port: 3000
+      targetPort: 3000
+---
+# ---------- Capteurs simulés ----------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sensor
+  namespace: iot
+spec:
+  replicas: 3
+  selector:
+    matchLabels: {app: sensor}
+  template:
+    metadata:
+      labels: {app: sensor}
+    spec:
+      containers:
+        - name: sensor
+          image: iot-project-sensor:latest
+          imagePullPolicy: Never
+          env:
+            - name: MQTT_HOST
+              value: mosquitto
+            - name: MQTT_PORT
+              value: "8883"
+            - name: MQTT_USER
+              valueFrom:
+                secretKeyRef: {name: mqtt-credentials, key: MQTT_USER}
+            - name: MQTT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mqtt-credentials, key: MQTT_PASSWORD}
+            - name: PUBLISH_INTERVAL
+              value: "2"
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts:
+            - name: mqtt-ca
+              mountPath: /etc/mosquitto/certs
+              readOnly: true
+      volumes:
+        - name: mqtt-ca
+          secret:
+            secretName: mosquitto-tls
+            items:
+              - key: ca.crt
+                path: ca.crt

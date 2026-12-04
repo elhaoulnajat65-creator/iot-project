@@ -1,0 +1,157 @@
+# network-policies.yaml - Isolation réseau de la chaîne IoT (namespace "iot")
+# Principe : tout est interdit par défaut, puis on autorise uniquement les flux nécessaires.
+#
+# Flux autorisés :
+#   sensor   -> mosquitto : 8883 (MQTT TLS)
+#   telegraf -> mosquitto : 8883
+#   telegraf -> influxdb  : 8086
+#   grafana  -> influxdb  : 8086
+#   tous     -> DNS (kube-dns) : 53
+#   accès à grafana : 3000 (port-forward)
+---
+# 1. Interdire tout le trafic entrant et sortant par défaut
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: iot
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# 2. Autoriser la résolution DNS pour tous les pods
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: iot
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+# 3. Mosquitto : reçoit uniquement des capteurs et de Telegraf
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mosquitto-ingress
+  namespace: iot
+spec:
+  podSelector:
+    matchLabels: {app: mosquitto}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: sensor}
+        - podSelector:
+            matchLabels: {app: telegraf}
+      ports:
+        - {protocol: TCP, port: 8883}
+---
+# 4. Capteurs : peuvent contacter uniquement Mosquitto
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sensor-egress
+  namespace: iot
+spec:
+  podSelector:
+    matchLabels: {app: sensor}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: mosquitto}
+      ports:
+        - {protocol: TCP, port: 8883}
+---
+# 5. Telegraf : lit Mosquitto, écrit dans InfluxDB
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: telegraf-egress
+  namespace: iot
+spec:
+  podSelector:
+    matchLabels: {app: telegraf}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: mosquitto}
+      ports:
+        - {protocol: TCP, port: 8883}
+    - to:
+        - podSelector:
+            matchLabels: {app: influxdb}
+      ports:
+        - {protocol: TCP, port: 8086}
+---
+# 6. InfluxDB : reçoit uniquement de Telegraf et de Grafana
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: influxdb-ingress
+  namespace: iot
+spec:
+  podSelector:
+    matchLabels: {app: influxdb}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: telegraf}
+        - podSelector:
+            matchLabels: {app: grafana}
+      ports:
+        - {protocol: TCP, port: 8086}
+---
+# 7. Grafana : peut contacter uniquement InfluxDB, et reçoit sur 3000
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: grafana-egress
+  namespace: iot
+spec:
+  podSelector:
+    matchLabels: {app: grafana}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: influxdb}
+      ports:
+        - {protocol: TCP, port: 8086}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: grafana-ingress
+  namespace: iot
+spec:
+  podSelector:
+    matchLabels: {app: grafana}
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 3000}
